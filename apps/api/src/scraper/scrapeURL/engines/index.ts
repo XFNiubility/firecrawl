@@ -1,6 +1,11 @@
-import { ScrapeActionContent } from "../../../lib/entities";
+import type { ScrapeActionContent } from "../../../lib/entities";
+import type {
+  ActionOutcome,
+  NetworkResponse,
+} from "../../../controllers/v2/types";
 import { config } from "../../../config";
-import type { BrowserCookie, Meta } from "..";
+import type { JsonObject } from "../../../lib/json-types";
+import type { Meta } from "..";
 import { documentMaxReasonableTime, scrapeDocument } from "./document";
 import { pdfMaxReasonableTime, scrapePDF } from "./pdf";
 import { fetchMaxReasonableTime, scrapeURLWithFetch } from "./fetch";
@@ -14,20 +19,22 @@ import {
   isWikimediaUrl,
 } from "./wikipedia";
 import { hasFormatOfType } from "../../../lib/format-utils";
+import { isRawBase64Only, prefersMarkdownDirect } from "../lib/markdownOptions";
 import type { PdfMetadata } from "./pdf/types";
 import { AgentIndexOnlyError, NoCachedDataError } from "../error";
-import { hasCustomRequestContext } from "../lib/request-context";
+import {
+  hasCustomRenderingOptions,
+  hasCustomRequestContext,
+} from "../lib/request-context";
+import { FILE_FEATURE_FLAGS } from "../lib/handoffFeatureFlags";
 import { service } from "../../../service";
 import type {
   Engine as RegisteredEngine,
   EngineFeatureName,
   EngineName,
 } from "../../../service/engines";
-import {
-  coreEngineFeatures,
-  coreEngineSpecs,
-  type CoreEngineName,
-} from "./metadata";
+import { coreEngineFeatures, coreEngineSpecs } from "./metadata";
+import type { CoreEngineName } from "./metadata";
 import { scrapeHooks, toScrapeMeta } from "../hooks";
 
 export { coreEngineFeatures };
@@ -47,14 +54,17 @@ export interface EngineScrapeResult {
 
   screenshot?: string;
   actions?: {
-    screenshots: string[];
-    scrapes: ScrapeActionContent[];
-    javascriptReturns: {
+    screenshots: Array<string>;
+    scrapes: Array<ScrapeActionContent>;
+    javascriptReturns: Array<{
       type: string;
       value: unknown;
-    }[];
-    pdfs: string[];
+    }>;
+    pdfs: Array<string>;
+    outcomes?: Array<ActionOutcome>;
   };
+
+  network?: Array<NetworkResponse>;
 
   pdfMetadata?: PdfMetadata;
 
@@ -63,13 +73,16 @@ export interface EngineScrapeResult {
   };
 
   contentType?: string;
+  etag?: string;
+  partial?: boolean;
+  timedOutFormats?: Array<string>;
 
-  postprocessorsUsed?: string[];
+  postprocessorsUsed?: Array<string>;
   warning?: string;
 
   proxyUsed: "basic" | "stealth";
   timezone?: string;
-  exchange?: Record<string, unknown>;
+  exchange?: JsonObject;
 }
 
 const coreEngineRuntime: Record<
@@ -113,24 +126,41 @@ const coreEngineRuntime: Record<
   },
 };
 
+type MutableRegisteredEngine = {
+  -readonly [K in keyof RegisteredEngine]: RegisteredEngine[K];
+};
+
 /** Built-in scrape engine registrations, in default fallback tie-break order. */
-export const coreEngines: readonly RegisteredEngine[] = coreEngineSpecs.map(
+export const coreEngines: ReadonlyArray<RegisteredEngine> = coreEngineSpecs.map(
   spec => {
     const runtime = coreEngineRuntime[spec.name];
-    return {
+    const engine: MutableRegisteredEngine = {
       name: spec.name,
       quality: spec.quality,
       features: spec.features,
-      ...(spec.explicitOnly ? { explicitOnly: true } : {}),
-      ...(spec.cache ? { cache: true } : {}),
-      ...(spec.fileOnly ? { fileOnly: true } : {}),
-      ...(spec.supportsProfile ? { supportsProfile: true } : {}),
-      ...(spec.prefetchesFiles ? { prefetchesFiles: true } : {}),
-      ...(spec.allowEmptyContent ? { allowEmptyContent: true } : {}),
       enabled: runtime.enabled,
       scrape: runtime.scrape,
       maxReasonableTime: runtime.maxReasonableTime,
     };
+    if (spec.explicitOnly) {
+      engine.explicitOnly = true;
+    }
+    if (spec.cache) {
+      engine.cache = true;
+    }
+    if (spec.fileOnly) {
+      engine.fileOnly = true;
+    }
+    if (spec.supportsProfile) {
+      engine.supportsProfile = true;
+    }
+    if (spec.prefetchesFiles) {
+      engine.prefetchesFiles = true;
+    }
+    if (spec.allowEmptyContent) {
+      engine.allowEmptyContent = true;
+    }
+    return engine;
   },
 );
 
@@ -150,7 +180,12 @@ function shouldAllowCacheEngines(meta: Meta): boolean {
   const screenshotFormat = hasFormatOfType(meta.options.formats, "screenshot");
   const hasCustomScreenshotSettings =
     screenshotFormat?.viewport !== undefined ||
-    screenshotFormat?.quality !== undefined;
+    screenshotFormat?.quality !== undefined ||
+    screenshotFormat?.selector !== undefined ||
+    screenshotFormat?.clip !== undefined ||
+    (screenshotFormat?.format !== undefined &&
+      screenshotFormat.format !== "png") ||
+    screenshotFormat?.settleAnimations === false;
 
   const extOptions = meta.options as Meta["options"] & {
     maxAge?: number;
@@ -158,8 +193,12 @@ function shouldAllowCacheEngines(meta: Meta): boolean {
   };
   return (
     !hasCustomScreenshotSettings &&
+    !hasFormatOfType(meta.options.formats, "network") &&
+    !hasFormatOfType(meta.options.formats, "rawBase64") &&
+    !prefersMarkdownDirect(meta.options.formats) &&
     extOptions.maxAge !== 0 &&
-    !hasCustomRequestContext(extOptions)
+    !hasCustomRequestContext(extOptions) &&
+    !hasCustomRenderingOptions(extOptions)
   );
 }
 
@@ -182,12 +221,6 @@ const getFeaturePriority = (flag: FeatureFlag): number => {
 };
 
 function isEngineAllowedByPolicy(meta: Meta, engine: Engine): boolean {
-  // Zero data retention scrapes never use the Wikipedia engine: they stay on
-  // the engines that fetch the page directly.
-  if (engine === "wikipedia" && meta.internalOptions.zeroDataRetention) {
-    return false;
-  }
-
   const registered = service.engines.get(engine);
 
   const extOptions = meta.options as Meta["options"] & {
@@ -228,13 +261,13 @@ export type FallbackEngineEntry = {
 
 export function resolveCandidateEngines(
   meta: Meta,
-  candidates: readonly Engine[],
+  candidates: ReadonlyArray<Engine>,
   existing: ReadonlyMap<Engine, FallbackEngineEntry>,
   options?: { suppressUnsupportedWarnings?: boolean },
-): FallbackEngineEntry[] {
+): Array<FallbackEngineEntry> {
   const suppressUnsupportedWarnings =
     options?.suppressUnsupportedWarnings === true;
-  const resolved: FallbackEngineEntry[] = [];
+  const resolved: Array<FallbackEngineEntry> = [];
   for (const engine of new Set(candidates)) {
     if (!isEngineAllowedByPolicy(meta, engine)) {
       continue;
@@ -269,9 +302,25 @@ export function resolveCandidateEngines(
   return resolved;
 }
 
+const NON_RAW_BASE64_ENGINES = new Set<string>([
+  "playwright",
+  "wikipedia",
+  "exchange",
+  "fire-engine;tlsclient",
+  "fire-engine;tlsclient;stealth",
+]);
+
+function isRawBase64CapableEngine(engine: Engine): boolean {
+  if (NON_RAW_BASE64_ENGINES.has(engine)) {
+    return false;
+  }
+  const registered = service.engines.get(engine);
+  return registered?.cache !== true;
+}
+
 export async function buildFallbackList(
   meta: Meta,
-): Promise<FallbackEngineEntry[]> {
+): Promise<Array<FallbackEngineEntry>> {
   let selected = await selectFallbackList(meta);
   const hooks = scrapeHooks();
   if (hooks?.has("scrape.engines.select")) {
@@ -286,6 +335,10 @@ export async function buildFallbackList(
     });
   }
 
+  if (hasFormatOfType(meta.options.formats, "rawBase64") !== undefined) {
+    selected = selected.filter(entry => isRawBase64CapableEngine(entry.engine));
+  }
+
   meta.logger.info("Selected engines", {
     selectedEngines: selected,
   });
@@ -293,12 +346,16 @@ export async function buildFallbackList(
   return selected;
 }
 
-async function selectFallbackList(meta: Meta): Promise<FallbackEngineEntry[]> {
+async function selectFallbackList(
+  meta: Meta,
+): Promise<Array<FallbackEngineEntry>> {
   const extOptions = meta.options as Meta["options"] & {
     minAge?: number;
     lockdown?: boolean;
   };
-  if (hasFormatOfType(meta.options.formats, "rawBase64")) {
+  const hasRawBase64 =
+    hasFormatOfType(meta.options.formats, "rawBase64") !== undefined;
+  if (hasRawBase64) {
     if (meta.internalOptions.agentIndexOnly) {
       throw new AgentIndexOnlyError();
     }
@@ -307,16 +364,49 @@ async function selectFallbackList(meta: Meta): Promise<FallbackEngineEntry[]> {
       throw new NoCachedDataError();
     }
 
-    return [];
+    if (extOptions.lockdown) {
+      return [];
+    }
+  }
+
+  if (hasFormatOfType(meta.options.formats, "network")) {
+    if (meta.internalOptions.agentIndexOnly) {
+      throw new AgentIndexOnlyError();
+    }
+
+    if (extOptions.minAge !== undefined) {
+      throw new NoCachedDataError();
+    }
   }
 
   const enabled = service.engines.enabled();
-  const _engines: Engine[] = enabled
+  const _engines: Array<Engine> = enabled
     .filter(engine => !engine.explicitOnly)
     .map(engine => engine.name);
-  const cacheEngines: Engine[] = enabled
+  const cacheEngines: Array<Engine> = enabled
     .filter(engine => engine.cache === true)
     .map(engine => engine.name);
+
+  if (hasRawBase64) {
+    const rawBase64Only = isRawBase64Only(meta.options.formats);
+    if (rawBase64Only && meta.internalOptions.forceEngine === undefined) {
+      if (
+        _engines.includes("fetch") &&
+        isEngineAllowedByPolicy(meta, "fetch")
+      ) {
+        return [{ engine: "fetch", unsupportedFeatures: new Set() }];
+      }
+      return [];
+    }
+    const allowedForRawBase64 = rawBase64Only
+      ? new Set<string>(["fetch"])
+      : new Set<string>(["fetch", "pdf", "document"]);
+    for (let i = _engines.length - 1; i >= 0; i--) {
+      if (!allowedForRawBase64.has(_engines[i])) {
+        _engines.splice(i, 1);
+      }
+    }
+  }
 
   if (extOptions.lockdown) {
     _engines.length = 0;
@@ -341,48 +431,78 @@ async function selectFallbackList(meta: Meta): Promise<FallbackEngineEntry[]> {
     }
   }
 
-  const currentEngines =
+  const rawCurrentEngines =
     meta.internalOptions.forceEngine !== undefined
       ? Array.isArray(meta.internalOptions.forceEngine)
         ? meta.internalOptions.forceEngine
         : [meta.internalOptions.forceEngine]
       : _engines;
+  const currentEngines = hasRawBase64
+    ? rawCurrentEngines.filter(isRawBase64CapableEngine)
+    : rawCurrentEngines;
 
-  // Score stealthProxy only when at least one non-cache, non-file candidate
-  // engine actually fetches pages through a stealth proxy. Otherwise counting
-  // the flag would narrow an HTML scrape down to file parsers.
-  const scoresStealthProxy = currentEngines.some(engine => {
-    const registered = service.engines.get(engine);
-    return (
-      registered !== undefined &&
-      hasFeature(registered.features, "stealthProxy") &&
-      !registered.cache &&
-      !isFileOnlyEngine(registered)
-    );
-  });
+  const allowedEngines = currentEngines.filter(engine =>
+    isEngineAllowedByPolicy(meta, engine),
+  );
+  const candidateEngines =
+    meta.featureFlags.has("network") &&
+    meta.internalOptions.forceEngine === undefined
+      ? allowedEngines.filter(engine => {
+          const registered = service.engines.get(engine);
+          return (
+            registered !== undefined &&
+            hasFeature(registered.features, "network")
+          );
+        })
+      : allowedEngines;
+
+  // Score stealthProxy and rendering-control flags only when at least one
+  // non-cache, non-file candidate engine declares support for them. Otherwise
+  // counting an unsupported flag in self-hosted setups without a full browser
+  // engine would exclude every available engine with NoEnginesLeftError.
+  const hasCapablePageEngine = (flag: FeatureFlag): boolean =>
+    candidateEngines.some(engine => {
+      const registered = service.engines.get(engine);
+      return (
+        registered !== undefined &&
+        hasFeature(registered.features, flag) &&
+        !registered.cache &&
+        !isFileOnlyEngine(registered)
+      );
+    });
+  const scoresStealthProxy = hasCapablePageEngine("stealthProxy");
+  const conditionallyScoredFlags = new Set<FeatureFlag>([
+    "stealthProxy",
+    "viewport",
+    "colorScheme",
+    "waitForSelector",
+    "dismissOverlays",
+    "includeFrames",
+  ]);
+  const scoredConditionalFlags = new Set<FeatureFlag>(
+    [...conditionallyScoredFlags].filter(flag => hasCapablePageEngine(flag)),
+  );
   const isScoredFlag = (flag: FeatureFlag) =>
-    scoresStealthProxy || flag !== "stealthProxy";
+    !conditionallyScoredFlags.has(flag) || scoredConditionalFlags.has(flag);
 
   const prioritySum = [...meta.featureFlags]
     .filter(isScoredFlag)
     .reduce((a, x) => a + getFeaturePriority(x), 0);
   const priorityThreshold = Math.floor(prioritySum / 2);
-  let selectedEngines: {
+  let selectedEngines: Array<{
     engine: Engine;
     supportScore: number;
     unsupportedFeatures: Set<FeatureFlag>;
-  }[] = [];
+  }> = [];
 
-  for (const engine of currentEngines) {
-    if (!isEngineAllowedByPolicy(meta, engine)) continue;
-
+  for (const engine of candidateEngines) {
     const registered = service.engines.get(engine);
     if (!registered) {
       meta.logger.warn("Skipping unregistered engine", { engine });
       continue;
     }
 
-    const supportedFlags: FeatureFlag[] = [];
+    const supportedFlags: Array<FeatureFlag> = [];
     const unsupportedFeatures = new Set<FeatureFlag>();
     for (const flag of meta.featureFlags) {
       if (hasFeature(registered.features, flag)) {
@@ -396,7 +516,11 @@ async function selectFallbackList(meta: Meta): Promise<FallbackEngineEntry[]> {
       .filter(isScoredFlag)
       .reduce((a, x) => a + getFeaturePriority(x), 0);
 
-    if (supportScore >= priorityThreshold) {
+    if (
+      supportScore >= priorityThreshold ||
+      (meta.featureFlags.has("network") &&
+        hasFeature(registered.features, "network"))
+    ) {
       selectedEngines.push({ engine, supportScore, unsupportedFeatures });
     }
   }
@@ -407,6 +531,21 @@ async function selectFallbackList(meta: Meta): Promise<FallbackEngineEntry[]> {
     );
     if (stealthCapable.length > 0) {
       selectedEngines = stealthCapable;
+    }
+  }
+
+  // A file flag means the URL is known to serve that file type. An engine
+  // that cannot parse it would only rediscover the type and ask for the same
+  // flag again, so it must not outrank the parser.
+  const fileFlags = [...meta.featureFlags].filter(flag =>
+    FILE_FEATURE_FLAGS.has(flag),
+  );
+  if (fileFlags.length > 0) {
+    const fileCapable = selectedEngines.filter(x =>
+      fileFlags.some(flag => !x.unsupportedFeatures.has(flag)),
+    );
+    if (fileCapable.length > 0) {
+      selectedEngines = fileCapable;
     }
   }
 
@@ -437,9 +576,8 @@ export async function scrapeURLWithEngine(
   engine: Engine,
 ): Promise<EngineScrapeResult> {
   const registered = requireEngine(engine);
-  const fn = registered.scrape;
   const logger = meta.logger.child({
-    method: fn.name || "scrapeURLWithEngine",
+    method: registered.scrape.name || "scrapeURLWithEngine",
     engine,
   });
 
@@ -454,15 +592,15 @@ export async function scrapeURLWithEngine(
     featureFlags,
   };
 
-  return await fn(_meta);
+  return await registered.scrape(_meta);
 }
 
 export function getEngineMaxReasonableTime(meta: Meta, engine: Engine): number {
-  const mrt = service.engines.get(engine)?.maxReasonableTime;
+  const registered = service.engines.get(engine);
   // shan't happen - mogery
-  if (mrt === undefined) {
+  if (registered?.maxReasonableTime === undefined) {
     meta.logger.warn("No MRT for engine", { engine });
-    return 30000;
+    return 30_000;
   }
-  return mrt(meta);
+  return registered.maxReasonableTime(meta);
 }

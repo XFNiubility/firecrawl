@@ -1,7 +1,8 @@
-import express, { type Request, type Response } from "express";
+import express from "express";
+import type { Request, Response } from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { z } from "zod";
+import { buildV2RequestSchemas } from "../controllers/v2/types";
 import {
   authenticate,
   createService,
@@ -9,12 +10,13 @@ import {
   openAuth,
   openRequest,
   resolveRequestContext,
-  type AuthModule,
-  type BillingModule,
-  type BlocklistModule,
-  type CoreParts,
-  type PolicyModule,
-  type RequestSchemas,
+} from "./index";
+import type {
+  AuthModule,
+  BillingModule,
+  BlocklistModule,
+  CoreParts,
+  PolicyModule,
 } from "./index";
 import { testService, withService } from "./testing";
 
@@ -153,43 +155,9 @@ describe("authenticate", () => {
   });
 });
 
-function stubSchemas(): RequestSchemas {
-  const pass = z.object({}).passthrough();
-  return {
-    scrape: z
-      .object({
-        url: z.string().url(),
-        zeroDataRetention: z.boolean().optional(),
-      })
-      .passthrough(),
-    parse: pass,
-    crawl: z
-      .object({
-        url: z.string().url(),
-        limit: z.number().optional(),
-      })
-      .passthrough(),
-    batchScrape: z
-      .object({
-        urls: z.array(z.string().url()),
-        ignoreInvalidURLs: z.boolean().optional(),
-      })
-      .passthrough(),
-    batchScrapeNoURLValidation: z
-      .object({
-        urls: z.array(z.string()),
-        ignoreInvalidURLs: z.boolean().optional(),
-      })
-      .passthrough(),
-    map: z.object({ url: z.string().url() }).passthrough(),
-    search: z.object({ query: z.string() }).passthrough(),
-    scrapeOptions: pass,
-  } as unknown as RequestSchemas;
-}
-
 const schemaParts: CoreParts = {
   ...parts,
-  buildRequestSchemas: stubSchemas,
+  buildRequestSchemas: buildV2RequestSchemas,
 };
 
 describe("openRequest", () => {
@@ -244,6 +212,92 @@ describe("openRequest", () => {
       });
     });
   });
+
+  it("rejects unavailable scrape formats before billing and still admits markdown", async () => {
+    const billing = {
+      authorize: vi
+        .fn<BillingModule["authorize"]>()
+        .mockResolvedValue({ ok: true }),
+      charge: vi.fn<BillingModule["charge"]>(),
+    };
+    const handler = vi.fn((_req: Request, res: Response) => {
+      res.json({ success: true });
+    });
+    const app = express();
+    app.use(express.json());
+    app.post("/scrape", authenticate("scrape"), openRequest("scrape"), handler);
+    const scrape = (formats: Array<unknown>, options = {}) =>
+      request(app)
+        .post("/scrape")
+        .send({ url: "https://example.com", formats, ...options });
+
+    await withService(testService({}, schemaParts, { billing }), async () => {
+      for (const format of [
+        "summary",
+        { type: "json", prompt: "Extract the title" },
+        { type: "query", prompt: "What is this page about?" },
+        { type: "question", question: "What is this page about?" },
+      ]) {
+        const res = await scrape(["markdown", format]);
+        expect(res.status).toBe(400);
+        expect(res.body.code).toBe("LLM_NOT_CONFIGURED");
+      }
+      for (const option of ["checkPromptInjection", "onlyCleanContent"]) {
+        const res = await scrape(["markdown"], { [option]: true });
+        expect(res.status).toBe(400);
+        expect(res.body).toMatchObject({
+          code: "LLM_NOT_CONFIGURED",
+          error: expect.stringContaining(option),
+        });
+      }
+      expect(billing.authorize).not.toHaveBeenCalled();
+      expect(billing.charge).not.toHaveBeenCalled();
+      expect(handler).not.toHaveBeenCalled();
+
+      expect((await scrape(["markdown"])).status).toBe(200);
+      expect(billing.authorize).toHaveBeenCalledTimes(1);
+      expect(handler).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it.each(["openai", "ollama"] as const)(
+    "admits LLM formats with only %s enabled",
+    async name => {
+      const model = vi.fn();
+      const svc = testService({}, schemaParts, {}, [
+        {
+          name: "providers",
+          llmProviders: [{ name, enabled: () => true, model }],
+        },
+      ]);
+      const app = express();
+      app.use(express.json());
+      app.post(
+        "/scrape",
+        authenticate("scrape"),
+        openRequest("scrape"),
+        (_req, res) => {
+          res.sendStatus(200);
+        },
+      );
+      await withService(svc, async () => {
+        const response = await request(app)
+          .post("/scrape")
+          .send({
+            url: "https://example.com",
+            checkPromptInjection: true,
+            onlyCleanContent: true,
+            formats: [
+              "summary",
+              "json",
+              { type: "query", prompt: "What is this?" },
+            ],
+          });
+        expect(response.status).toBe(200);
+        expect(model).not.toHaveBeenCalled();
+      });
+    },
+  );
 
   it("emits request.rejected and halts when policy, billing, or blocklist refuses", async () => {
     const rejected = vi.fn();

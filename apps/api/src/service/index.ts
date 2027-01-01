@@ -13,7 +13,11 @@ export type {
   ErrorScrapeLog,
   TransportableErrorClass,
 } from "../lib/error";
-export type { SearchResultType, SearchV2Response } from "../lib/entities";
+export type {
+  PaperSearchResult,
+  SearchResultType,
+  SearchV2Response,
+} from "../lib/entities";
 export type { Meta } from "../scraper/scrapeURL";
 export type { EngineScrapeResult } from "../scraper/scrapeURL/engines";
 export { coreParts } from "./core-parts";
@@ -62,8 +66,11 @@ export type {
   Hooks,
   HooksOf,
   HtmlCleaning,
+  HttpRequestCompleted,
   InfoOf,
   JobKind,
+  MapFinishedOptions,
+  MapState,
   NamesOfKind,
   Observe,
   PayloadOf,
@@ -72,12 +79,15 @@ export type {
   RequestEvent,
   RequestKind,
   ResponseInfo,
+  ResponsePayload,
   ScrapeFinished,
+  ScrapeFinishedMetadata,
   ScrapeMeta,
   ScrapePlan,
   ScrapeState,
   SearchHit,
   SearchPlan,
+  SearchState,
   Transform,
   ValueOf,
 } from "./hooks";
@@ -138,6 +148,7 @@ export type {
   PolicyContextResult,
   PolicyHttpContext,
   PolicyModule,
+  ScrapeUrlAdmitInput,
   PrepareUploadInput,
   PrepareUploadResult,
   QueueBackendOverride,

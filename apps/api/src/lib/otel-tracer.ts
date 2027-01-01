@@ -1,17 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { SpanKind } from "@opentelemetry/api";
 import {
   context,
   createContextKey,
   diag,
   isSpanContextValid,
   propagation,
-  SpanKind,
   SpanStatusCode,
   trace,
-  type Attributes,
-  type AttributeValue,
-  type Context,
-  type Link,
-  type Span,
+} from "@opentelemetry/api";
+import type {
+  Attributes,
+  AttributeValue,
+  Context,
+  Link,
+  Span,
 } from "@opentelemetry/api";
 import {
   AlwaysOffSampler,
@@ -21,11 +24,13 @@ import {
   ParentBasedSampler,
   SamplingDecision,
   TraceIdRatioBasedSampler,
-  type ReadableSpan,
-  type Sampler,
-  type SamplingResult,
-  type SpanExporter,
-  type SpanProcessor,
+} from "@opentelemetry/sdk-trace-node";
+import type {
+  ReadableSpan,
+  Sampler,
+  SamplingResult,
+  SpanExporter,
+  SpanProcessor,
 } from "@opentelemetry/sdk-trace-node";
 import {
   defaultResource,
@@ -52,6 +57,11 @@ const ZERO_DATA_RETENTION_CONTEXT_KEY = createContextKey(
   "firecrawl.zero_data_retention",
 );
 
+// Tracks ZDR independently of the OTel context manager so isZeroDataRetentionActive
+// still works when log export is enabled without a registered TracerProvider.
+const zdrAsyncStorage = new AsyncLocalStorage<boolean>();
+const redactedExceptionStorage = new AsyncLocalStorage<boolean>();
+
 export function withZeroDataRetention<T>(
   zeroDataRetention: boolean | undefined,
   fn: () => T,
@@ -60,9 +70,11 @@ export function withZeroDataRetention<T>(
     return fn();
   }
 
-  return context.with(
-    context.active().setValue(ZERO_DATA_RETENTION_CONTEXT_KEY, true),
-    fn,
+  return zdrAsyncStorage.run(true, () =>
+    context.with(
+      context.active().setValue(ZERO_DATA_RETENTION_CONTEXT_KEY, true),
+      fn,
+    ),
   );
 }
 
@@ -76,7 +88,10 @@ function isZeroDataRetentionContext(ctx: Context): boolean {
  * the AI SDK's `experimental_telemetry`.
  */
 export function isZeroDataRetentionActive(): boolean {
-  return isZeroDataRetentionContext(context.active());
+  return (
+    zdrAsyncStorage.getStore() === true ||
+    isZeroDataRetentionContext(context.active())
+  );
 }
 
 // Traces flagged ZDR after their root span started (a `*.zero_data_retention`
@@ -96,9 +111,9 @@ function markTraceZeroDataRetention(traceId: string): void {
 
   zeroDataRetentionTraces.add(traceId);
   if (zeroDataRetentionTraces.size > ZERO_DATA_RETENTION_TRACE_LIMIT) {
-    const oldest = zeroDataRetentionTraces.values().next().value;
-    if (oldest !== undefined) {
-      zeroDataRetentionTraces.delete(oldest);
+    const oldest = zeroDataRetentionTraces.values().next();
+    if (!oldest.done) {
+      zeroDataRetentionTraces.delete(oldest.value);
     }
   }
 }
@@ -125,7 +140,7 @@ class ZeroDataRetentionSampler implements Sampler {
     spanName: string,
     spanKind: SpanKind,
     attributes: Attributes,
-    links: Link[],
+    links: Array<Link>,
   ): SamplingResult {
     if (hasZeroDataRetentionAttribute(attributes)) {
       markTraceZeroDataRetention(traceId);
@@ -194,7 +209,7 @@ class ZeroDataRetentionSpanProcessor implements SpanProcessor {
  */
 export function samplerFromEnv(name?: string, arg?: string): Sampler {
   const hasArg = arg !== undefined && arg.trim() !== "";
-  const parsedRatio = hasArg ? Number(arg) : NaN;
+  const parsedRatio = hasArg ? Number(arg) : Number.NaN;
   const validRatio =
     Number.isFinite(parsedRatio) && parsedRatio >= 0 && parsedRatio <= 1;
   if (hasArg && !validRatio) {
@@ -242,16 +257,15 @@ interface TracerProviderOptions {
 export function createTracerProvider(
   options: TracerProviderOptions,
 ): NodeTracerProvider {
+  const serviceAttributes: Attributes = {
+    [ATTR_SERVICE_NAME]: options.serviceName,
+  };
+  if (options.serviceInstanceId) {
+    serviceAttributes["service.instance.id"] = options.serviceInstanceId;
+  }
   const resource = defaultResource()
     .merge(detectResources({ detectors: [envDetector] }))
-    .merge(
-      resourceFromAttributes({
-        [ATTR_SERVICE_NAME]: options.serviceName,
-        ...(options.serviceInstanceId
-          ? { "service.instance.id": options.serviceInstanceId }
-          : {}),
-      }),
-    );
+    .merge(resourceFromAttributes(serviceAttributes));
 
   return new NodeTracerProvider({
     resource,
@@ -279,9 +293,15 @@ export function serializeTraceContext(): SerializedTraceContext {
   propagation.inject(context.active(), carrier);
 
   const serialized: SerializedTraceContext = {};
-  if (carrier.traceparent) serialized.traceparent = carrier.traceparent;
-  if (carrier.tracestate) serialized.tracestate = carrier.tracestate;
-  if (carrier.baggage) serialized.baggage = carrier.baggage;
+  if (carrier.traceparent) {
+    serialized.traceparent = carrier.traceparent;
+  }
+  if (carrier.tracestate) {
+    serialized.tracestate = carrier.tracestate;
+  }
+  if (carrier.baggage) {
+    serialized.baggage = carrier.baggage;
+  }
   return serialized;
 }
 
@@ -293,7 +313,7 @@ export async function withTraceContextAsync<T>(
     return fn();
   }
 
-  const carrier: Record<string, string> = {
+  const carrier: SerializedTraceContext = {
     traceparent: serializedContext.traceparent,
   };
   if (serializedContext.tracestate) {
@@ -335,6 +355,8 @@ interface SpanOptions {
    * nothing is recorded or exported.
    */
   zeroDataRetention?: boolean;
+  /** Omits free-form exception details on this span and its descendants. */
+  redactExceptionDetails?: boolean;
 }
 
 export async function withSpan<T>(
@@ -344,7 +366,7 @@ export async function withSpan<T>(
 ): Promise<T> {
   const tracer = trace.getTracer(TRACER_NAME);
 
-  return withZeroDataRetention(options?.zeroDataRetention, () =>
+  const startSpan = () =>
     tracer.startActiveSpan(
       name,
       { kind: options?.kind, attributes: cleanAttributes(options?.attributes) },
@@ -362,7 +384,12 @@ export async function withSpan<T>(
           span.end();
         }
       },
-    ),
+    );
+
+  return withZeroDataRetention(options?.zeroDataRetention, () =>
+    options?.redactExceptionDetails
+      ? redactedExceptionStorage.run(true, startSpan)
+      : startSpan(),
   );
 }
 
@@ -372,6 +399,11 @@ export async function withSpan<T>(
  */
 export function recordSpanException(span: Span, error: unknown): void {
   erroredSpans.add(span);
+  if (redactedExceptionStorage.getStore()) {
+    span.recordException({ name: "Error", message: "[redacted]" });
+    span.setStatus({ code: SpanStatusCode.ERROR });
+    return;
+  }
   span.recordException(error instanceof Error ? error : String(error));
   span.setStatus({
     code: SpanStatusCode.ERROR,
